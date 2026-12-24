@@ -39,7 +39,44 @@ jobs:
 
       - name: Merge Upstream (覆盖式)
         run: |
-          git merge upstream/main --no-commit --no-edit -X theirs
+          # -X theirs 只能自动消解"内容冲突"（同一文件两边都改）。
+          # modify/delete 冲突它管不到：上游删了某文件、本地 HEAD 仍改着它时，
+          # merge 会中途 exit 1，留下半合并的工作树。run #170 就是卡在这里
+          # （上游删除 .github/scripts/prepare-rust.sh，本地 HEAD 仍在修改它）。
+          # 因此对残留的未合并项统一按上游对齐：上游有则取上游版本，上游删则跟随删除。
+          # 相关定制后续由固定清单 + apply-build-tuning.py 重新生成，跟随删除不会丢定制。
+          MERGE_RC=0
+          git merge upstream/main --no-commit --no-edit -X theirs || MERGE_RC=$?
+
+          UNMERGED="$(git diff --name-only --diff-filter=U)"
+          while IFS= read -r f; do
+            [ -n "$f" ] || continue
+            if git cat-file -e "upstream/main:$f" 2>/dev/null; then
+              echo "[保留上游] $f"
+              git checkout upstream/main -- "$f" && git add -- "$f"
+            else
+              echo "[跟随上游删除] $f"
+              git rm -q -f -- "$f" 2>/dev/null || { rm -f -- "$f"; git add -A -- "$f"; }
+            fi
+          done <<< "$UNMERGED"
+
+          LEFT="$(git diff --name-only --diff-filter=U)"
+          if [ -n "$LEFT" ]; then
+            echo "::error::仍有无法自动消解的冲突，需人工介入："
+            echo "$LEFT"
+            exit 1
+          fi
+
+          if [ ! -f .git/MERGE_HEAD ]; then
+            if [ "$MERGE_RC" -eq 0 ]; then
+              echo "上游无新提交（Already up to date），继续执行幂等定制补丁"
+            else
+              echo "::error::merge 失败（退出码 $MERGE_RC）且未进入待提交状态"
+              exit 1
+            fi
+          else
+            echo "merge 完成，冲突已全部消解"
+          fi
 
       - name: Apply Custom Patches
         run: |
@@ -166,19 +203,25 @@ jobs:
           print('agh-lite source injected')
           PYEOF
 
-          # ========== 10. WRT-CORE.yml / prepare-rust.sh：构建调优补丁 ==========
-          # dl 缓存、job 与 rustup 超时是上游文件内部的定制，统一交给幂等脚本注入，
+          # ========== 9. WRT-CORE.yml / prepare-rust.sh：构建调优补丁 ==========
+          # dl 缓存、job 超时、rustup 超时都是上游文件内部的定制，统一交给幂等脚本注入，
           # 避免下次 merge -X theirs 时被上游版本覆盖。
+          # 注意：上游 2026-12 已删除 .github/scripts/prepare-rust.sh 且不再调用它，
+          # 脚本内部会自行跳过该项，不再因文件缺失中断。
           python3 .github/scripts/apply-build-tuning.py
 
-          # ========== 9. 验证定制生效：任一断言失败立即终止，防止带残缺配置推送 ==========
+          # ========== 10. 验证定制生效：任一断言失败立即终止，防止带残缺配置推送 ==========
           grep -q 'CONFIG: \[IPQ60XX-WIFI-YES, IPQ60XX-WIFI-NO\]' .github/workflows/QCA-ALL.yml || { echo "QCA-ALL 矩阵定制丢失"; exit 1; }
           grep -q 'luci-app-lucky=y' Config/GENERAL.txt || { echo "GENERAL.txt lucky 定制丢失"; exit 1; }
           grep -q 'UPDATE_PACKAGE "lucky"' Scripts/Packages.sh || { echo "Packages.sh lucky 源丢失"; exit 1; }
           ! grep -q 'CONFIG_PACKAGE_smartdns-ui=y' Config/GENERAL.txt || { echo "smartdns-ui 应为禁用状态但仍存在"; exit 1; }
           grep -q './wrt/dl' .github/workflows/WRT-CORE.yml || { echo "WRT-CORE dl 缓存定制丢失"; exit 1; }
           grep -q 'timeout-minutes: 240' .github/workflows/WRT-CORE.yml || { echo "WRT-CORE core job 超时定制丢失"; exit 1; }
-          grep -q 'timeout 300 rustup target add' .github/scripts/prepare-rust.sh || { echo "prepare-rust 超时定制丢失"; exit 1; }
+          if [ -f .github/scripts/prepare-rust.sh ]; then
+            grep -q 'timeout 300 rustup target add' .github/scripts/prepare-rust.sh || { echo "prepare-rust 超时定制丢失"; exit 1; }
+          else
+            echo "上游已移除 prepare-rust.sh，跳过 rustup 超时校验"
+          fi
           grep -q 'CONFIG_PACKAGE_luci-app-adguardhome-lite=y' Config/GENERAL.txt || { echo "GENERAL.txt adguardhome-lite 未启用"; exit 1; }
           grep -q 'CONFIG_PACKAGE_luci-app-adguardhome=n' Config/GENERAL.txt || { echo "旧版 adguardhome 未禁用，会与 lite 冲突"; exit 1; }
           grep -q 'Ozero-top/luci-app-adguardhome-lite' Scripts/Packages.sh || { echo "Packages.sh agh-lite 源丢失"; exit 1; }
