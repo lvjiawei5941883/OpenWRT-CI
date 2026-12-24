@@ -7,8 +7,11 @@
   2. WRT-CORE.yml job 级 timeout-minutes（防止挂死耗尽 6 小时默认上限）
   3. WRT-CORE.yml Save Build Cache 容错（缓存超限不拖垮整个 job）
   4. prepare-rust.sh 的 rustup target add 加超时与重试（rustup 会静默挂死）
+     注意：上游自 2026-12 起已删除该脚本且 WRT-CORE.yml 不再调用它，
+     文件不存在时本项自动跳过，不再抛 FileNotFoundError 中断同步流程。
 """
 
+import os
 import re
 import sys
 
@@ -131,13 +134,17 @@ def main():
             handle.write(tuned)
         changed.append(WRT_CORE)
 
-    with open(PREPARE_RUST, encoding='utf-8') as handle:
-        rust = handle.read()
-    tuned_rust = patch_prepare_rust(rust)
-    if tuned_rust != rust:
-        with open(PREPARE_RUST, 'w', encoding='utf-8', newline='\n') as handle:
-            handle.write(tuned_rust)
-        changed.append(PREPARE_RUST)
+    # 上游已移除 prepare-rust.sh：文件不存在就跳过，不再因 FileNotFoundError 中断同步
+    if os.path.isfile(PREPARE_RUST):
+        with open(PREPARE_RUST, encoding='utf-8') as handle:
+            rust = handle.read()
+        tuned_rust = patch_prepare_rust(rust)
+        if tuned_rust != rust:
+            with open(PREPARE_RUST, 'w', encoding='utf-8', newline='\n') as handle:
+                handle.write(tuned_rust)
+            changed.append(PREPARE_RUST)
+    else:
+        print('[tuning] 跳过 %s：上游已移除该脚本' % PREPARE_RUST)
 
     print('[tuning] updated: %s' % (', '.join(changed) if changed else 'nothing (already tuned)'))
     return 0
