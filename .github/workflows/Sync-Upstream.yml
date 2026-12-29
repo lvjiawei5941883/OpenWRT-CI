@@ -31,6 +31,7 @@ jobs:
         Config/IPQ60XX-WIFI-YES.txt
         Config/IPQ60XX-WIFI-NO.txt
         .github/workflows/QCA-ALL.yml
+        README.md
     steps:
       - name: Checkout
         uses: actions/checkout@v4
