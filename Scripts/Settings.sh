@@ -51,6 +51,3 @@ if [[ "${WRT_TARGET^^}" == *"QUALCOMMAX"* ]]; then
 		echo "qualcommax set up nowifi successfully!"
 	fi
 fi
-
-#在私有/手动插件配置之后选择 WIFI 默认值传递路径。
-python3 "$GITHUB_WORKSPACE/Scripts/configure-wifi.py" || exit 1

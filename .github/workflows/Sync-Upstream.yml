@@ -1,8 +1,8 @@
-# Sync-Upstream.yml
-# 作用：将 fork 与上游 VIKINGYFY/OpenWRT-CI 同步，并在 merge -X theirs 覆盖后
-#       以"删行+追加"的固定清单模式恢复/注入老板的定制，最后推回仓库。
-# 触发：手动 workflow_dispatch，或下方 cron 定时。
-# 注意：本 workflow 只负责"同步上游+打补丁"，不编译固件；编译请再跑 QCA-ALL.yml。
+# SPDX-License-Identifier: MIT
+# 同步上游：把 fork 完整对齐 VIKINGYFY/OpenWRT-CI/main，
+# 只有下方 CUSTOM_FILES 白名单里的文件保留本仓库版本。
+# 触发：每天定时，或手动 workflow_dispatch。
+# 说明：本 workflow 只同步代码，不编译固件；编译由 QCA-ALL 负责。
 
 name: Sync-Upstream
 
@@ -11,7 +11,8 @@ on:
     - cron: '0 23 * * *'      # UTC 23:00 = 北京时间次日 07:00
   workflow_dispatch:
 
-permissions: write-all
+permissions:
+  contents: write
 
 concurrency:
   group: sync-upstream
@@ -20,6 +21,16 @@ concurrency:
 jobs:
   sync:
     runs-on: ubuntu-latest
+    env:
+      UPSTREAM_REPO: VIKINGYFY/OpenWRT-CI
+      UPSTREAM_BRANCH: main
+      # 定制文件白名单：同步后这些文件强制保留本仓库版本
+      CUSTOM_FILES: >-
+        Config/PRIVATE.txt
+        Scripts/PRIVATE.sh
+        Config/IPQ60XX-WIFI-YES.txt
+        Config/IPQ60XX-WIFI-NO.txt
+        .github/workflows/QCA-ALL.yml
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -29,214 +40,100 @@ jobs:
 
       - name: Setup Git
         run: |
-          git config user.name "github-actions[bot]"
+          git config user.name  "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git" 2>/dev/null || \
+            git remote set-url upstream "https://github.com/${UPSTREAM_REPO}.git"
 
-      - name: Fetch Upstream
+      - name: Snapshot custom files
         run: |
-          git remote add upstream https://github.com/VIKINGYFY/OpenWRT-CI.git 2>/dev/null || true
-          git fetch upstream main
+          rm -rf /tmp/keep && mkdir -p /tmp/keep
+          for f in $CUSTOM_FILES; do
+            if [ -f "$f" ]; then
+              mkdir -p "/tmp/keep/$(dirname "$f")"
+              cp "$f" "/tmp/keep/$f"
+              echo "[快照] $f"
+            else
+              echo "::warning::白名单文件不存在，跳过：$f"
+            fi
+          done
+          ls -R /tmp/keep
 
-      - name: Merge Upstream (覆盖式)
+      - name: Merge upstream
         run: |
-          # -X theirs 只能自动消解"内容冲突"（同一文件两边都改）。
-          # modify/delete 冲突它管不到：上游删了某文件、本地 HEAD 仍改着它时，
-          # merge 会中途 exit 1，留下半合并的工作树。run #170 就是卡在这里
-          # （上游删除 .github/scripts/prepare-rust.sh，本地 HEAD 仍在修改它）。
-          # 因此对残留的未合并项统一按上游对齐：上游有则取上游版本，上游删则跟随删除。
-          # 相关定制后续由固定清单 + apply-build-tuning.py 重新生成，跟随删除不会丢定制。
+          set -o pipefail
+          git fetch --no-tags upstream "$UPSTREAM_BRANCH"
+
+          if git merge-base --is-ancestor FETCH_HEAD HEAD; then
+            echo "已经领先或等于上游，无需合并。"
+            echo "NOOP=1" >> "$GITHUB_ENV"
+            exit 0
+          fi
+
           MERGE_RC=0
-          git merge upstream/main --no-commit --no-edit -X theirs || MERGE_RC=$?
+          git merge FETCH_HEAD --no-commit --no-edit -X theirs || MERGE_RC=$?
+          echo "merge rc=$MERGE_RC"
 
+          # modify/delete 类冲突 -X theirs 处理不了：上游有则取上游，上游已删则跟随删除
           UNMERGED="$(git diff --name-only --diff-filter=U)"
           while IFS= read -r f; do
             [ -n "$f" ] || continue
-            if git cat-file -e "upstream/main:$f" 2>/dev/null; then
-              echo "[保留上游] $f"
-              git checkout upstream/main -- "$f" && git add -- "$f"
+            if git cat-file -e "FETCH_HEAD:$f" 2>/dev/null; then
+              echo "[取上游] $f"
+              git checkout FETCH_HEAD -- "$f" && git add -- "$f"
             else
-              echo "[跟随上游删除] $f"
-              git rm -q -f -- "$f" 2>/dev/null || { rm -f -- "$f"; git add -A -- "$f"; }
+              echo "[跟随删除] $f"
+              rm -rf -- "$f"
+              git add -A -- "$f"
             fi
           done <<< "$UNMERGED"
 
           LEFT="$(git diff --name-only --diff-filter=U)"
           if [ -n "$LEFT" ]; then
-            echo "::error::仍有无法自动消解的冲突，需人工介入："
+            echo "::error::仍有无法自动消解的冲突，需人工介入"
             echo "$LEFT"
             exit 1
           fi
 
-          if [ ! -f .git/MERGE_HEAD ]; then
-            if [ "$MERGE_RC" -eq 0 ]; then
-              echo "上游无新提交（Already up to date），继续执行幂等定制补丁"
-            else
-              echo "::error::merge 失败（退出码 $MERGE_RC）且未进入待提交状态"
-              exit 1
-            fi
-          else
-            echo "merge 完成，冲突已全部消解"
-          fi
-
-      - name: Apply Custom Patches
+      - name: Restore custom files
+        if: env.NOOP != '1'
         run: |
-          # ========== 1. 固定 QCA-ALL 编译矩阵：仅 IPQ60XX 的 YES / NO 两套 ==========
-          sed -i 's/CONFIG: \[.*\]/CONFIG: [IPQ60XX-WIFI-YES, IPQ60XX-WIFI-NO]/' .github/workflows/QCA-ALL.yml
-
-          # ========== 2. WRT-CORE.yml：修复上游包名 libunistring -> libunistring-dev ==========
-          grep -q 'libunistring-dev' .github/workflows/WRT-CORE.yml || \
-            sed -i 's/\blibunistring\b/libunistring-dev/g' .github/workflows/WRT-CORE.yml
-
-          # ========== 3. WRT-CORE.yml：删除 gh cache delete 整块（避免 for/done 空循环语法错误） ==========
-          python3 << 'PYEOF'
-          with open('.github/workflows/WRT-CORE.yml', 'r') as f:
-              lines = f.readlines()
-
-          result = []
-          in_block = False
-          for line in lines:
-              if not in_block and 'steps.check-cache.outputs.cache-hit' in line and line.strip().startswith('if '):
-                  in_block = True
-                  continue
-              if in_block:
-                  if line.strip() == 'fi':
-                      in_block = False
-                  continue
-              result.append(line)
-
-          with open('.github/workflows/WRT-CORE.yml', 'w') as f:
-              f.writelines(result)
-
-          print('cache cleanup block removed')
-          PYEOF
-
-          # ========== 4. IPQ60XX-WIFI-YES.txt：仅京东云两台（带WIFI驱动） ==========
-          cat > Config/IPQ60XX-WIFI-YES.txt << 'EOF'
-          #设备平台
-          CONFIG_TARGET_qualcommax=y
-          CONFIG_TARGET_qualcommax_ipq60xx=y
-          #设备列表
-          CONFIG_TARGET_DEVICE_qualcommax_ipq60xx_DEVICE_jdcloud_re-cs-02=y
-          CONFIG_TARGET_DEVICE_qualcommax_ipq60xx_DEVICE_jdcloud_re-ss-01=y
-          EOF
-
-          # ========== 5. IPQ60XX-WIFI-NO.txt：仅京东云两台（关闭WIFI驱动） ==========
-          cat > Config/IPQ60XX-WIFI-NO.txt << 'EOF'
-          #设备平台
-          CONFIG_TARGET_qualcommax=y
-          CONFIG_TARGET_qualcommax_ipq60xx=y
-          #设备列表
-          CONFIG_TARGET_DEVICE_qualcommax_ipq60xx_DEVICE_jdcloud_re-cs-02=y
-          CONFIG_TARGET_DEVICE_qualcommax_ipq60xx_DEVICE_jdcloud_re-ss-01=y
-          #WIFI驱动
-          CONFIG_PACKAGE_kmod-ath=n
-          CONFIG_PACKAGE_kmod-ath11k=n
-          CONFIG_PACKAGE_kmod-ath11k-ahb=n
-          CONFIG_PACKAGE_kmod-ath11k-pci=n
-          CONFIG_PACKAGE_ath11k-firmware-ipq6018=n
-          CONFIG_PACKAGE_ath11k-firmware-ipq6018-ddwrt=n
-          CONFIG_PACKAGE_ath11k-firmware-qcn9074=n
-          CONFIG_PACKAGE_ath11k-firmware-qcn9074-ddwrt=n
-          EOF
-
-          # ========== 6. GENERAL.txt：固定取消的插件（删行+追加，幂等、不依赖锚点） ==========
-          for pkg in homeproxy gecoosac samba4 nikki v2raya passwall; do
-            sed -i "/^CONFIG_PACKAGE_luci-app-$pkg=/d" Config/GENERAL.txt
-            echo "CONFIG_PACKAGE_luci-app-$pkg=n" >> Config/GENERAL.txt
-          done
-
-          # ========== 7. GENERAL.txt：固定增加的插件 ==========
-          for pkg in diskman tailscale easytier lucky mosdns smartdns filemanager usteer athena-led oxidns; do
-            sed -i "/^CONFIG_PACKAGE_luci-app-$pkg=/d" Config/GENERAL.txt
-            echo "CONFIG_PACKAGE_luci-app-$pkg=y" >> Config/GENERAL.txt
-          done
-
-          # ========== 7a. GENERAL.txt：AdGuard Home 换成 lite 版 ==========
-          # 旧版 luci-app-adguardhome 上游停更，与 LuCI 26.x 的菜单/dispatcher 已脱节。
-          # lite 的 Makefile 声明 CONFLICTS:=luci-app-adguardhome，两包必须一 y 一 n，否则编译期直接冲突。
-          sed -i "/^CONFIG_PACKAGE_luci-app-adguardhome=/d" Config/GENERAL.txt
-          echo "CONFIG_PACKAGE_luci-app-adguardhome=n" >> Config/GENERAL.txt
-          sed -i "/^CONFIG_PACKAGE_luci-app-adguardhome-lite=/d" Config/GENERAL.txt
-          echo "CONFIG_PACKAGE_luci-app-adguardhome-lite=y" >> Config/GENERAL.txt
-          # lite 是 Lua 式 LuCI 插件（luci.mk + luasrc/view），依赖与作者 install.sh 的 apk 清单一致；
-          # curl / wget-ssl 由 Makefile 的 LUCI_DEPENDS 自动带入，这里只补 LuCI 侧运行时。
-          for pkg in luci-compat luci-lua-runtime luci-lib-jsonc ca-bundle; do
-            sed -i "/^CONFIG_PACKAGE_$pkg=/d" Config/GENERAL.txt
-            echo "CONFIG_PACKAGE_$pkg=y" >> Config/GENERAL.txt
-          done
-
-          # ========== 7b. GENERAL.txt：确保 smartdns-ui 不参与编译 ==========
-          # 老板决定：smartdns-ui 会拉起 Rust 工具链（rustc/cargo/rust-bindgen），
-          # 该部分不受 ccache 保护，每次编译固定多耗约 1 小时，已弃用。
-          # 此处保留删行，防止上游同步时把它带回来。
-          sed -i "/^CONFIG_PACKAGE_smartdns-ui=/d" Config/GENERAL.txt
-
-          # ========== 8. Packages.sh：追加插件源（幂等，存在则跳过） ==========
-          for entry in 'lucky|gdy666/luci-app-lucky|main' 'oxidns|svenshi/luci-app-oxidns|main'; do
-            name="${entry%%|*}"; rest="${entry#*|}"
-            repo="${rest%%|*}"; branch="${rest#*|}"
-            if ! grep -q "UPDATE_PACKAGE \"$name\"" Scripts/Packages.sh; then
-              echo "UPDATE_PACKAGE \"$name\" \"$repo\" \"$branch\"" >> Scripts/Packages.sh
+          changed=0
+          for f in $CUSTOM_FILES; do
+            [ -f "/tmp/keep/$f" ] || continue
+            mkdir -p "$(dirname "$f")"
+            if ! cmp -s "/tmp/keep/$f" "$f"; then
+              cp "/tmp/keep/$f" "$f"
+              echo "[恢复定制] $f"
+              changed=1
             fi
+            git add -A -- "$f"
           done
+          echo "CUSTOM_RESTORED=$changed" >> "$GITHUB_ENV"
 
-          # ========== 8a. Packages.sh：AdGuard Home lite 源（源码在仓库 src/ 子目录） ==========
-          # 不能套 UPDATE_PACKAGE 的 pkg 分支：该仓库名与包名同为 luci-app-adguardhome-lite，
-          # 分支逻辑会先 clone 到 ./package/luci-app-adguardhome-lite，再把提取目录 cp 进去、
-          # 最后 rm -rf 整个路径，等于把自己删掉。故单独克隆后提取，用标记块保证幂等。
-          python3 << 'PYEOF'
-          import re
-          p = 'Scripts/Packages.sh'
-          s = open(p, encoding='utf-8').read()
-          s = re.sub(r'\n# >>> agh-lite BEGIN.*?# <<< agh-lite END\n', '\n', s, flags=re.S)
-          s = re.sub(r'^UPDATE_PACKAGE "adguardhome".*\n', '', s, flags=re.M)
-          block = '''
-          # >>> agh-lite BEGIN
-          #AdGuard Home 管理中心（lite）：源码在仓库 src/ 下，需提取后拷入 package/
-          rm -rf ./package/luci-app-adguardhome ./package/luci-app-adguardhome-lite
-          for d in $(find ./feeds/luci/ ./feeds/packages/ -maxdepth 3 -type d -iname "*adguardhome*" 2>/dev/null); do rm -rf "$d"; done
-          git clone --depth=1 --single-branch --branch main https://github.com/Ozero-top/luci-app-adguardhome-lite.git /tmp/agh-lite
-          cp -rf /tmp/agh-lite/src/luci-app-adguardhome-lite ./package/ && rm -rf /tmp/agh-lite
-          # <<< agh-lite END
-          '''
-          open(p, 'w', encoding='utf-8').write(s.rstrip() + '\n' + block)
-          print('agh-lite source injected')
-          PYEOF
-
-          # ========== 9. WRT-CORE.yml / prepare-rust.sh：构建调优补丁 ==========
-          # dl 缓存、job 超时、rustup 超时都是上游文件内部的定制，统一交给幂等脚本注入，
-          # 避免下次 merge -X theirs 时被上游版本覆盖。
-          # 注意：上游 2026-12 已删除 .github/scripts/prepare-rust.sh 且不再调用它，
-          # 脚本内部会自行跳过该项，不再因文件缺失中断。
-          python3 .github/scripts/apply-build-tuning.py
-
-          # ========== 10. 验证定制生效：任一断言失败立即终止，防止带残缺配置推送 ==========
-          grep -q 'CONFIG: \[IPQ60XX-WIFI-YES, IPQ60XX-WIFI-NO\]' .github/workflows/QCA-ALL.yml || { echo "QCA-ALL 矩阵定制丢失"; exit 1; }
-          grep -q 'luci-app-lucky=y' Config/GENERAL.txt || { echo "GENERAL.txt lucky 定制丢失"; exit 1; }
-          grep -q 'UPDATE_PACKAGE "lucky"' Scripts/Packages.sh || { echo "Packages.sh lucky 源丢失"; exit 1; }
-          ! grep -q 'CONFIG_PACKAGE_smartdns-ui=y' Config/GENERAL.txt || { echo "smartdns-ui 应为禁用状态但仍存在"; exit 1; }
-          grep -q './wrt/dl' .github/workflows/WRT-CORE.yml || { echo "WRT-CORE dl 缓存定制丢失"; exit 1; }
-          grep -q 'timeout-minutes: 240' .github/workflows/WRT-CORE.yml || { echo "WRT-CORE core job 超时定制丢失"; exit 1; }
-          if [ -f .github/scripts/prepare-rust.sh ]; then
-            grep -q 'timeout 300 rustup target add' .github/scripts/prepare-rust.sh || { echo "prepare-rust 超时定制丢失"; exit 1; }
-          else
-            echo "上游已移除 prepare-rust.sh，跳过 rustup 超时校验"
-          fi
-          grep -q 'CONFIG_PACKAGE_luci-app-adguardhome-lite=y' Config/GENERAL.txt || { echo "GENERAL.txt adguardhome-lite 未启用"; exit 1; }
-          grep -q 'CONFIG_PACKAGE_luci-app-adguardhome=n' Config/GENERAL.txt || { echo "旧版 adguardhome 未禁用，会与 lite 冲突"; exit 1; }
-          grep -q 'Ozero-top/luci-app-adguardhome-lite' Scripts/Packages.sh || { echo "Packages.sh agh-lite 源丢失"; exit 1; }
-          grep -q 'agh-lite BEGIN' Scripts/Packages.sh || { echo "Packages.sh agh-lite 标记块丢失"; exit 1; }
-          ! grep -q 'UPDATE_PACKAGE "adguardhome"' Scripts/Packages.sh || { echo "旧版 adguardhome 源仍在"; exit 1; }
-          echo "全部定制校验通过"
-
-      - name: Commit & Push
+      - name: Commit and push
+        if: env.NOOP != '1'
+        env:
+          GH_TOKEN: ${{ secrets.PAT_TOKEN || secrets.GITHUB_TOKEN }}
         run: |
-          git add -A
-          if git diff --cached --quiet; then
-            echo "无改动，跳过提交"
+          if git diff --cached --quiet && git diff --quiet; then
+            echo "没有变化，结束。"
             exit 0
           fi
-          git commit -m "sync: 同步上游 $(git rev-parse --short upstream/main) 并应用定制补丁"
-          # 用 PAT 推送：默认 GITHUB_TOKEN 无 workflows 权限，无法更新 .github/workflows/ 下文件
-          # persist-credentials:false 已禁用 GITHUB_TOKEN 凭据注入，直接内联 PAT URL 推送
-          git push https://x-access-token:${{ secrets.PAT_TOKEN }}@github.com/lvjiawei5941883/OpenWRT-CI.git HEAD:main
+          UP_SHA="$(git rev-parse --short FETCH_HEAD)"
+          git commit -m "chore: sync upstream ${UPSTREAM_REPO}@${UP_SHA} (keep custom whitelist)" \
+            || { echo "nothing to commit"; exit 0; }
+          git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
+            "HEAD:${GITHUB_REF_NAME}"
+
+      - name: Verify custom files
+        if: env.NOOP != '1'
+        run: |
+          fail=0
+          for f in $CUSTOM_FILES; do
+            if [ -f "/tmp/keep/$f" ]; then
+              cmp -s "/tmp/keep/$f" "$f" || { echo "::error::定制文件被上游覆盖：$f"; fail=1; }
+            fi
+          done
+          [ "$fail" -eq 0 ] && echo "定制文件校验通过。"
+          exit "$fail"

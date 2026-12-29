@@ -15,11 +15,11 @@ on:
   workflow_dispatch:
     inputs:
       SSID:
-        description: 'Wi-Fi 名称前缀；留空使用仓库变量或 OWRT。'
+        description: 'Wi-Fi 名称前缀，留空则用仓库变量 WRT_SSID，再留空用 OWRT。'
         required: false
         type: string
       WORD:
-        description: 'Wi-Fi 密码（8 至 63 字符）；会公开在 Release 说明。'
+        description: 'Wi-Fi 密码（8~63 位），留空则用仓库变量 WRT_WORD，再留空用 12345678。会公开显示在 Release 说明。'
         required: false
         type: string
       PACKAGE:
@@ -56,7 +56,7 @@ jobs:
       WRT_THEME: vantage
       #默认主机名
       WRT_NAME: OWRT
-      #默认WIFI名称前缀
+      #默认WIFI名称
       WRT_SSID: ${{inputs.SSID || vars.WRT_SSID || 'OWRT'}}
       #默认WIFI密码
       WRT_WORD: ${{inputs.WORD || vars.WRT_WORD || '12345678'}}

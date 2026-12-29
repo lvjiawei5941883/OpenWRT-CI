@@ -17,11 +17,9 @@ on:
         required: true
         type: string
       WRT_SSID:
-        description: 'Router Tool 的 Wi-Fi 名称前缀；官方源码使用完整名称。'
         required: true
         type: string
       WRT_WORD:
-        description: 'Wi-Fi 密码，8 至 63 个可打印 ASCII 字符。'
         required: true
         type: string
       WRT_IP:
@@ -66,7 +64,6 @@ jobs:
   core:
     name: ${{inputs.WRT_SOURCE}}
     runs-on: ubuntu-latest
-    timeout-minutes: 240
     outputs:
       cache_prefix: ${{steps.initialize-values.outputs.cache_prefix}}
       cache_key: ${{steps.clone-code.outputs.cache_key}}
@@ -143,7 +140,6 @@ jobs:
       - name: Check Scripts
         run: |
           find ./ -maxdepth 3 -type f -iregex ".*\(txt\|sh\)$" -exec dos2unix {} \; -exec chmod +x {} \;
-          python3 -m unittest discover -s tests -v
 
       - name: Restore Build Cache
         id: cache-restore
@@ -156,7 +152,6 @@ jobs:
             ./wrt/.ccache
             ./wrt/staging_dir/host*
             ./wrt/staging_dir/tool*
-            ./wrt/dl
 
       - name: Prepare Restored Build Cache
         if: ${{ !inputs.WRT_TEST && steps.cache-restore.outputs.cache-matched-key != '' }}
@@ -233,7 +228,6 @@ jobs:
 
       - name: Save Build Cache
         if: ${{ !inputs.WRT_TEST && success() && steps.cache-restore.outputs.cache-hit != 'true' }}
-        continue-on-error: true
         uses: actions/cache/save@main
         with:
           key: ${{env.WRT_CACHE_KEY}}
@@ -241,7 +235,6 @@ jobs:
             ./wrt/.ccache
             ./wrt/staging_dir/host*
             ./wrt/staging_dir/tool*
-            ./wrt/dl
 
       - name: Machine Information
         run: |
@@ -300,7 +293,7 @@ jobs:
             登录地址：${{env.WRT_IP}}
             登录密码：${{env.WRT_PW}}
 
-            WIFI名称：${{env.WRT_WIFI_NAME_INFO}}
+            WIFI名称：${{env.WRT_SSID}}
             WIFI密码：${{env.WRT_WORD}}
 
             内核版本：${{env.WRT_KVER}}
@@ -366,7 +359,6 @@ jobs:
     needs: core
     if: ${{ !inputs.WRT_TEST && needs.core.result == 'success' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
     concurrency:
       group: wrt-cache-rollover-${{github.ref}}-${{needs.core.outputs.cache_prefix}}
       cancel-in-progress: false

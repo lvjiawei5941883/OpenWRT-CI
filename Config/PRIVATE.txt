@@ -1,0 +1,40 @@
+# ============================================================
+# 私有插件配置（上游官方扩展点）
+# 由 Scripts/Settings.sh 在 GENERAL.txt 之后追加到 .config，
+# 后写覆盖先写，因此这里只需写与上游 GENERAL.txt 的差异项。
+# 上游 GENERAL.txt 保持原样不动，减少后续同步冲突。
+# ============================================================
+
+# ---------- 关闭：上游默认启用但本机不用 ----------
+CONFIG_PACKAGE_luci-app-homeproxy=n
+CONFIG_PACKAGE_luci-app-gecoosac=n
+CONFIG_PACKAGE_luci-app-samba4=n
+
+# ---------- 关闭：源码默认带出但本机不用 ----------
+CONFIG_PACKAGE_luci-app-nikki=n
+CONFIG_PACKAGE_luci-app-v2raya=n
+CONFIG_PACKAGE_luci-app-passwall=n
+CONFIG_PACKAGE_luci-app-dawn=n
+# 旧版 AdGuard Home 与 lite 版冲突，必须关闭
+CONFIG_PACKAGE_luci-app-adguardhome=n
+
+# ---------- 启用：自有插件 ----------
+CONFIG_PACKAGE_luci-app-lucky=y
+CONFIG_PACKAGE_luci-app-oxidns=y
+CONFIG_PACKAGE_luci-app-adguardhome-lite=y
+CONFIG_PACKAGE_luci-app-mosdns=y
+CONFIG_PACKAGE_luci-app-smartdns=y
+CONFIG_PACKAGE_luci-app-tailscale=y
+CONFIG_PACKAGE_luci-app-easytier=y
+CONFIG_PACKAGE_easytier=y
+CONFIG_PACKAGE_luci-app-usteer=y
+CONFIG_PACKAGE_luci-app-filemanager=y
+CONFIG_PACKAGE_luci-app-diskman=y
+CONFIG_PACKAGE_luci-app-athena-led=y
+CONFIG_PACKAGE_luci-i18n-athena-led-zh-cn=y
+CONFIG_PACKAGE_ca-bundle=y
+
+# ---------- qmodem 制式（仅保留通用 QMI，减小体积）----------
+CONFIG_PACKAGE_qmodem_INCLUDE_generic-qmi-wwan=y
+CONFIG_PACKAGE_qmodem_INCLUDE_nss-qmi-wwan=n
+CONFIG_PACKAGE_qmodem_INCLUDE_vendor-qmi-wwan=n
