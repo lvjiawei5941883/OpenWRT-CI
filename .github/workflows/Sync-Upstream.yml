@@ -115,11 +115,16 @@ jobs:
       - name: Commit and push
         if: env.NOOP != '1'
         env:
-          # 使用内置 GITHUB_TOKEN：永不过期，避免 PAT 失效导致推送失败。
-          # Auto-Clean 为定时触发，QCA-ALL 依赖其 workflow_run 事件，
-          # 因此不需要 PAT 去触发下游 workflow。
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # 必须使用带 workflow scope 的 PAT。
+          # 同步会更新 .github/workflows/ 下的文件，内置 GITHUB_TOKEN 没有该权限，
+          # 推送会被拒绝：refusing to allow a GitHub App to create or update
+          # workflow ... without `workflows` permission。
+          GH_TOKEN: ${{ secrets.PAT_TOKEN }}
         run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::PAT_TOKEN 未配置或为空，无法推送；需带 repo 与 workflow 权限"
+            exit 1
+          fi
           if git diff --cached --quiet && git diff --quiet; then
             echo "没有变化，结束。"
             exit 0
